@@ -1,0 +1,32 @@
+/// Bindings to `duckdb_shim.c`, which owns the connection pool and talks to `libduckdb`.
+namespace sql.duckdb
+
+/// Native entry points. Provide `Sys` at a program root or test, next to a `sql.duckdb` layer.
+///
+/// `shareable` because the shim locks its pool, DuckDB connections are never used by two callers at
+/// once, and each statement handle stays with the call that prepared it. Every operation is `priv`,
+/// so other packages reach DuckDB only through the layers. Calls block the current thread.
+pub shareable extern service Sys {
+    priv fn open(path: [u8], flags: u32, threads: u64, memory_limit: [u8], mut code: i32) -> u64 = "blood_duckdb_open"
+    priv fn close(pool: u64) = "blood_duckdb_close"
+    priv fn last_error(pool: u64, mut out: [u8]) -> u64 = "blood_duckdb_last_error"
+
+    priv fn begin(pool: u64, tx_id: u64, read_only: i32) -> i32 = "blood_duckdb_begin"
+    priv fn commit(pool: u64, tx_id: u64) -> i32 = "blood_duckdb_commit"
+    priv fn rollback(pool: u64, tx_id: u64) -> i32 = "blood_duckdb_rollback"
+    priv fn script(pool: u64, text: [u8], mut at: u64) -> i32 = "blood_duckdb_script"
+
+    priv fn prepare(pool: u64, tx_id: u64, text: [u8], params: u64, want_rows: i32, mut code: i32, mut at: u64) -> u64 = "blood_duckdb_prepare"
+    priv fn bind_null(op: u64, i: u64) -> i32 = "blood_duckdb_bind_null"
+    priv fn bind_bool(op: u64, i: u64, v: bool) -> i32 = "blood_duckdb_bind_bool"
+    priv fn bind_i64(op: u64, i: u64, v: i64) -> i32 = "blood_duckdb_bind_i64"
+    priv fn bind_f64(op: u64, i: u64, v: f64) -> i32 = "blood_duckdb_bind_f64"
+    priv fn bind_text(op: u64, i: u64, v: [u8]) -> i32 = "blood_duckdb_bind_text"
+    priv fn bind_blob(op: u64, i: u64, v: [u8]) -> i32 = "blood_duckdb_bind_blob"
+    priv fn execute(op: u64, mut changes: i64, mut columns: u64) -> i32 = "blood_duckdb_execute"
+    priv fn column_name(op: u64, col: u64) -> u64 = "blood_duckdb_column_name"
+    priv fn step(op: u64) -> i32 = "blood_duckdb_step"
+    priv fn cell(op: u64, col: u64, mut i: i64, mut f: f64, mut len: u64) -> i32 = "blood_duckdb_cell"
+    priv fn take(op: u64, mut out: [u8]) = "blood_duckdb_take"
+    priv fn finish(op: u64) = "blood_duckdb_finish"
+}

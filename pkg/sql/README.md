@@ -1,6 +1,6 @@
 # sql
 
-`sql` is Blood's interface for SQL databases. You write a query once, decode the rows into your own structs, and run it on SQLite or PostgreSQL by choosing which database layer to provide.
+`sql` is Blood's interface for SQL databases. You write a query once, decode the rows into your own structs, and run it on SQLite, PostgreSQL or DuckDB by choosing which database layer to provide.
 
 ```blood
 @derive(sql.Row)
@@ -22,7 +22,7 @@ Strings, numbers and other values written as `$name` or `${expr}` inside `sql"..
 
 ## Add it
 
-`sql` holds the interface. The adapters are separate packages: `sql.sqlite` for SQLite and `sql.pg` for PostgreSQL.
+`sql` holds the interface. The adapters are separate packages: `sql.sqlite` for SQLite, `sql.pg` for PostgreSQL and `sql.duckdb` for DuckDB.
 
 ```sh
 blood pkg add sql
@@ -48,6 +48,7 @@ pub fn count_items() -> i64 needs { sql.Db } fails { sql.Error } {
 | `sql.sqlite.OpenBytes(move image, options)` | In-memory, loaded from serialized SQLite bytes (`[]` for empty) |
 | `sql.sqlite.Open(path, options)` | A SQLite file |
 | `sql.pg.Open(config)`, `sql.pg.Pooled(pool)` | A PostgreSQL connection pool |
+| `sql.duckdb.Open(path, options)`, `sql.duckdb.Memory` | A DuckDB file, or one in memory. Needs the native `libduckdb` and `sql.duckdb.Sys` |
 | `sql.Recorder(dialect)` | A test double that records every call |
 
 A single `sql.sqlite.Open`, `sql.sqlite.OpenBytes`, `sql.sqlite.Memory`, or `sql.sqlite.MemoryWith` layer can be shared across scoped `fork` tasks instead of opening one per task; see [sql.sqlite](sqlite/README.md#transactions-and-pooling) for writer serialization and WAL reader pooling.
@@ -194,7 +195,9 @@ Layers you can stack on any database:
 - `sql.pg` uses Blood's cryptography and TLS, which are early pre-alpha and unaudited. Don't use them in production. See [sql.pg](pg/README.md).
 - `sql.sqlite.Open` can lose the last few commits if the machine loses power. To flush every commit, run `sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")` after opening. It is slower.
 - `sql.sqlite` groups and joins with a fixed hash key, so crafted data can make queries slow. Take care with values from untrusted users.
-- Adapters exist for SQLite and PostgreSQL only. `Mysql` and `Duckdb` are dialects that queries can render for, with no adapter. `sql.migrate` can't apply migrations on MySQL.
+- Adapters exist for SQLite, PostgreSQL and DuckDB. `Mysql` is a dialect that queries can render for, with no adapter.
+- DuckDB has no savepoints, so nested transactions fail with `Usage` there. See [sql.duckdb](duckdb/README.md#differences-from-the-other-adapters).
+- `sql.migrate` can't apply migrations on MySQL.
 - `sql.frag` and `sql.unsafe_raw` paste text into SQL. Never pass user input to them.
 - Migrations only go forward, and only one migrator may run at a time. Versions must be positive and ascending. A new version lower than one already applied fails with `Usage`, and so does a script with its own `BEGIN`, `COMMIT` or other transaction statement.
 - Run a nested `sql.tx`, `sql.tx_write` or `sql.tx_retry` inside `provide { sql.InTx(tx.id()) }`, from a separate `needs { sql.Db }` function, not directly in that block. Without `InTx` it starts a second transaction. SQLite then fails with `Busy`, and PostgreSQL runs it on another connection.
@@ -225,5 +228,6 @@ Layers you can stack on any database:
 
 - [sql.sqlite](sqlite/README.md): SQLite layers, pooling and options
 - [sql.pg](pg/README.md): PostgreSQL pool and configuration
+- [sql.duckdb](duckdb/README.md): DuckDB setup, options and differences
 - [bsqlite](../bsqlite/README.md): the SQLite engine under `sql.sqlite`
 - [Packages](../../docs/guide/packages.md): adding dependencies and capabilities

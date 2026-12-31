@@ -42,7 +42,7 @@ Gzip, Deflate and Zstandard are in `std.compress`.
 - `kv`: an embedded key-value store
 - `pg`: a PostgreSQL client
 - `redis` (early): a Redis client
-- `sql`, `sql.sqlite`, `sql.pg`: one interface for SQL databases, on `bsqlite` or `pg`
+- `sql`, `sql.sqlite`, `sql.pg`, `sql.duckdb`: one interface for SQL databases, on `bsqlite`, `pg` or DuckDB
 
 ## Networking
 

@@ -12,6 +12,14 @@ Licensed under the Unicode License V3; the full text is in [UNICODE-LICENSE.txt]
 (copied into each packaged tool release archive).
 This notice also covers the normalization tables in `std/text/norm_data.blood`.
 
+## DuckDB — MIT License
+
+`pkg/sql/duckdb/vendor/include/duckdb.h` is the unmodified C API header from DuckDB v2.0.1.
+
+- Copyright 2018-2026 Stichting DuckDB Foundation
+- Licensed under the MIT License; the full text is in `pkg/sql/duckdb/vendor/LICENSE`
+- Source: <https://github.com/duckdb/duckdb>
+
 ## notcurses — Apache License 2.0
 
 The octant lookup table in `pkg/terminal/subcell.blood` is derived from notcurses' `octtrans`.

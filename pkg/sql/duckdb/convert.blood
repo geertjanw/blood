@@ -1,0 +1,85 @@
+/// Error codes, bound values and result cells between `pkg/sql` and `duckdb_shim.c`.
+namespace sql.duckdb
+
+/// Map a non-zero `CODE_*` from `duckdb_shim.c` onto `sql.Error`. `at` is the syntax error offset.
+priv fn error_from_code(code: i32, at: u64) -> sql.Error {
+    match code {
+        1 => .Connection,
+        2 => .Busy,
+        3 => .Timeout,
+        4 => .UniqueViolation,
+        5 => .ForeignKeyViolation,
+        6 => .Constraint,
+        7 => .Syntax { at },
+        8 => .Decode,
+        9 => .Transaction,
+        10 => .Usage,
+        _ => .Internal,
+    }
+}
+
+priv fn check(code: i32) fails { sql.Error } {
+    if code != 0 { fail error_from_code(code, 0) }
+}
+
+/// Bind `v` to the 1-based parameter `i`. `Val.Ext` has no DuckDB meaning and fails with `Usage`.
+priv fn bind_val(op: u64, i: u64, v: sql.Val) needs { Sys } fails { sql.Error } {
+    let code = match v {
+        sql.Val.Null => Sys.bind_null(op, i),
+        sql.Val.Bool(b) => Sys.bind_bool(op, i, b),
+        sql.Val.Int(n) => Sys.bind_i64(op, i, n),
+        sql.Val.Real(f) => Sys.bind_f64(op, i, f),
+        sql.Val.Text(s) => Sys.bind_text(op, i, s),
+        sql.Val.Bytes(b) => Sys.bind_blob(op, i, b.view_of()),
+        sql.Val.Ext { .. } => fail sql.Error.Usage,
+    }
+    check(code)?
+}
+
+/// Copy the `len` bytes that the last `Sys.cell` or `Sys.column_name` call selected.
+priv fn take_bytes(op: u64, len: u64) -> Vec<u8> needs { Sys } {
+    let out: Vec<u8> = Vec.filled<u8>(len, 0)
+    if len > 0 { Sys.take(op, mut out.items.slice_mut(0, len)) }
+    out
+}
+
+priv fn take_text(op: u64, len: u64) -> str needs { Sys } fails { sql.Error } {
+    let raw = take_bytes(op, len)
+    try { std.Vec.into_str(move raw)? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+}
+
+/// Decode column `col` of the current row.
+priv fn read_cell(op: u64, col: u64) -> sql.Val needs { Sys } fails { sql.Error } {
+    let i: i64 = 0
+    let f: f64 = 0.0
+    let len: u64 = 0
+    let kind = Sys.cell(op, col, mut i, mut f, mut len)
+    match kind {
+        0 => .Null,
+        1 => .Bool(i != 0),
+        2 => .Int(i),
+        3 => .Real(f),
+        4 => .Text(take_text(op, len)?),
+        5 => .Bytes(take_bytes(op, len)),
+        _ => fail error_from_code(-kind, 0),
+    }
+}
+
+/// Read every remaining row of an executed statement.
+priv fn read_rows(op: u64, ncols: u64) -> sql.Rows needs { Sys } fails { sql.Error } {
+    let columns: Vec<str> = Vec.with_capacity<str>(ncols)
+    for c in 0..ncols {
+        let len = Sys.column_name(op, c)
+        columns.push(take_text(op, len)?)
+    }
+    let items: Vec<sql.Record> = []
+    while true {
+        let got = Sys.step(op)
+        if got == 0 { break }
+        if got < 0 { fail error_from_code(-got, 0) }
+        let vals: Vec<sql.Val> = Vec.with_capacity<sql.Val>(ncols)
+        for c in 0..ncols { vals.push(read_cell(op, c)?) }
+        items.push(sql.Record { vals })
+    }
+    sql.Rows { columns, items }
+}

@@ -75,9 +75,10 @@ for tests), `std.Log` (service; `log` provides sinks), `cli` (`cli.Command` CLI 
 | `kv` | an embedded key-value store | `Fs` |
 | `pg` | a PostgreSQL client | `Clock`, `Fs`, `Net`, `Random` |
 | `redis` (early) | a Redis client | `Clock`, `Fs`, `Net`, `Random` |
-| `sql` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock` |
-| `sql.sqlite` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock`, `Fs`, `Random`, `Stdio` |
-| `sql.pg` | one interface for SQL databases, on `bsqlite` or `pg` | `Clock`, `Fs`, `Net`, `Random` |
+| `sql` | one interface for SQL databases, on `bsqlite`, `pg` or DuckDB | `Clock` |
+| `sql.sqlite` | one interface for SQL databases, on `bsqlite`, `pg` or DuckDB | `Clock`, `Fs`, `Random`, `Stdio` |
+| `sql.pg` | one interface for SQL databases, on `bsqlite`, `pg` or DuckDB | `Clock`, `Fs`, `Net`, `Random` |
+| `sql.duckdb` | one interface for SQL databases, on `bsqlite`, `pg` or DuckDB | `Clock`, `Fs`, `Net`, `ffi` |
 
 ## Networking
 

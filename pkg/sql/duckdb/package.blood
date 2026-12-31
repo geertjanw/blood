@@ -1,0 +1,50 @@
+/// DuckDB `sql.Db` adapter over the native `libduckdb` C API (`namespace sql.duckdb`).
+///
+/// Capabilities: `.Fs` and `.Net` describe what DuckDB itself can reach (database files, `COPY`,
+/// `read_parquet`, extensions). The layers don't take `std.sys.Fs` or `std.sys.Net` in `needs`, so
+/// a mocked or denied file system doesn't restrict them. Use `external_access: false` for that.
+///
+/// Trust boundary: `ffi` compiles `duckdb_shim.c` and links `libduckdb`, which run as trusted native
+/// code with host process privileges. Zero `std.Unsafe`. Consumers opt in with
+/// `Dep { name: "sql.duckdb", allow_ffi: true }` and wire `provide { sql.duckdb.Sys, sql.duckdb.Memory }`
+/// at an authorized root.
+///
+/// Bundles `duckdb.h` from DuckDB v2.0.1 (MIT, see `vendor/LICENSE`). Linking needs `libduckdb`, for
+/// example through `LIBRARY_PATH`, and a shared library must also be found when the program runs.
+Package {
+    name: "sql.duckdb"
+    src: "."
+    caps: [.Clock, .Fs, .Net]
+    test_caps: [.Env, .Scheduler]
+    deps: [Dep { name: "sql", caps: [.Clock] }]
+    ffi: Ffi {
+        symbols: [
+            "blood_duckdb_open",
+            "blood_duckdb_close",
+            "blood_duckdb_last_error",
+            "blood_duckdb_begin",
+            "blood_duckdb_commit",
+            "blood_duckdb_rollback",
+            "blood_duckdb_script",
+            "blood_duckdb_prepare",
+            "blood_duckdb_bind_null",
+            "blood_duckdb_bind_bool",
+            "blood_duckdb_bind_i64",
+            "blood_duckdb_bind_f64",
+            "blood_duckdb_bind_text",
+            "blood_duckdb_bind_blob",
+            "blood_duckdb_execute",
+            "blood_duckdb_column_name",
+            "blood_duckdb_step",
+            "blood_duckdb_cell",
+            "blood_duckdb_take",
+            "blood_duckdb_finish",
+        ]
+        common: Link {
+            c_sources: ["duckdb_shim.c"]
+            include_dirs: ["vendor/include"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-O2"]
+            libs: ["duckdb"]
+        }
+    }
+}

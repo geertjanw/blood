@@ -1,0 +1,365 @@
+/// End-to-end tests for `sql.duckdb` against a linked `libduckdb`.
+namespace sql.duckdb
+
+@derive(Eq, Show, sql.Row)
+priv struct Item {
+    priv id: i64,
+    priv name: str,
+}
+
+@derive(Eq, Show, sql.Table)
+@sql.Table(name: "users")
+priv struct User {
+    priv id: i64,
+    @sql.Table(unique: true) priv email: str,
+    priv bio: Option<str>,
+    priv active: bool,
+    priv score: f64,
+    priv avatar: Vec<u8>,
+}
+
+@derive(Eq, Show, sql.Row)
+priv struct TextPair {
+    priv got: Option<str>,
+    priv want: Option<str>,
+}
+
+priv fn err_of<T>(r: Result<T, sql.Error>) -> Option<sql.Error> {
+    match r {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn count_items() -> i64 needs { sql.Db } fails { sql.Error } {
+    sql"SELECT count(*) FROM items".scalar<i64>()?
+}
+
+priv fn make_items() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script("CREATE TABLE items(id BIGINT PRIMARY KEY, name TEXT NOT NULL CHECK (name <> 'bad')); INSERT INTO items VALUES (1, 'one'), (2, 'two')")?
+}
+
+/// Assert that decoding each `expr` gives the text DuckDB's own cast gives.
+priv fn assert_same_text(exprs: [str]) needs { sql.Db, std.test.Asserts } fails { sql.Error } {
+    for e in exprs {
+        let q = "SELECT x AS got, x::VARCHAR AS want FROM (SELECT $e AS x)"
+        let pair = sql.query_one<TextPair>(q, [])?
+        assert pair.got == pair.want
+    }
+}
+
+test "typed queries, placeholders and row counts" {
+    provide { Sys, Memory } {
+        assert sql.Db.dialect() == .Duckdb
+        make_items()?
+        let name = "it's; --"
+        let id: i64 = 3
+        let made = sql"INSERT INTO items VALUES ($id, $name) RETURNING id, name".returning_one<Item>()?
+        assert made == Item { id: 3, name: "it's; --" }
+        assert sql"UPDATE items SET name = ${"x"} WHERE id >= ${2i64}".exec()? == 2
+        assert sql.exec("DELETE FROM items WHERE id = ?", [sql.int(1)])? == 1
+        assert sql.query_as<Item>("SELECT id, name FROM items WHERE id = ?2 OR id = ?1 ORDER BY id", [sql.int(3), sql.int(2)])?.len() == 2
+        assert sql"SELECT id, name FROM items WHERE id = ${99i64}".query_opt<Item>()? is .None
+        assert err_of(try sql"SELECT id, name FROM items WHERE id = ${99i64}".query_one<Item>()) == .Some(.NotFound)
+    }
+}
+
+test "derived table helpers round-trip every column kind" {
+    provide { Sys, Memory } {
+        sql.exec_script(User.create_table_sql(.Duckdb))?
+        let ada = User { id: 1, email: "ada@example.com", bio: .None, active: true, score: -0.5, avatar: [0, 255, 39] }
+        let bob = User { id: 2, email: "bob\0né", bio: .Some(""), active: false, score: 1e300, avatar: [] }
+        let _ = User.insert(ada)?
+        let _ = User.insert(bob)?
+        assert User.find(1)? == .Some(ada)
+        assert User.find(2)? == .Some(bob)
+        assert User.find(3)? is .None
+    }
+}
+
+test "integers wider than i64 stay exact" {
+    provide { Sys, Memory } {
+        // sum(BIGINT) is a HUGEINT.
+        assert sql"SELECT sum(i) FROM range(101) t(i)".scalar<i64>()? == 5050
+        assert sql"SELECT 9223372036854775807::UBIGINT".scalar<i64>()? == std.i64.MAX
+        assert sql"SELECT (-9223372036854775808)::HUGEINT".scalar<i64>()? == std.i64.MIN
+        assert sql"SELECT (-9223372036854775809)::HUGEINT".scalar<str>()? == "-9223372036854775809"
+        assert sql"SELECT 18446744073709551615::UBIGINT".scalar<str>()? == "18446744073709551615"
+        assert err_of(try sql"SELECT 18446744073709551615::UBIGINT".scalar<i64>()) == .Some(.Decode)
+        assert sql"SELECT (-170141183460469231731687303715884105728)::HUGEINT".scalar<str>()? == "-170141183460469231731687303715884105728"
+        assert sql"SELECT 340282366920938463463374607431768211455::UHUGEINT".scalar<str>()? == "340282366920938463463374607431768211455"
+    }
+}
+
+test "text for other types matches DuckDB's own cast" {
+    provide { Sys, Memory } {
+        assert_same_text([
+            "0::DECIMAL(4,2)", "(-0.05)::DECIMAL(4,2)", "12.30::DECIMAL(9,2)", "(-123456789.123)::DECIMAL(18,3)",
+            "99999999999999999999999999999999999.999::DECIMAL(38,3)", "(-0.001)::DECIMAL(38,38)", "7::DECIMAL(20,0)",
+            "0.5::DECIMAL(3,3)", "NULL::DECIMAL(5,1)",
+        ])?
+        assert_same_text([
+            "DATE '2026-12-31'", "DATE '1969-12-31'", "DATE '0001-01-01'", "DATE '0044-03-15 (BC)'", "DATE '12345-01-02'",
+            "'infinity'::DATE", "'-infinity'::DATE", "TIME '00:00:00'", "TIME '23:59:59.120300'", "TIME '24:00:00'",
+        ])?
+        assert_same_text([
+            "TIMESTAMP '2026-12-31 10:02:03.5'", "TIMESTAMP '1969-12-31 23:59:59.999999'", "TIMESTAMP '0044-03-15 (BC) 01:02:03'",
+            "TIMESTAMP '1900-01-01 00:00:00'", "'infinity'::TIMESTAMP", "'-infinity'::TIMESTAMP", "TIMESTAMP_S '1950-06-01 12:00:01'",
+            "TIMESTAMP_MS '1950-06-01 12:00:01.25'", "TIMESTAMP_NS '1950-06-01 12:00:01.123456789'",
+        ])?
+        assert_same_text([
+            "INTERVAL '1' YEAR", "INTERVAL '-14 months'", "INTERVAL '1 day'", "INTERVAL '3 days 04:05:06.7'",
+            "INTERVAL '-90 minutes'", "INTERVAL '0' DAY", "INTERVAL '2 years 1 month -1 days -1 microseconds'", "INTERVAL '100 hours'",
+        ])?
+        assert_same_text([
+            "'12:30:00+02'::TIMETZ", "'12:30:00.25-05:30'::TIMETZ", "'12:30:00+00'::TIMETZ",
+            "'00112233-4455-6677-8899-aabbccddeeff'::UUID", "'ffffffff-ffff-ffff-ffff-ffffffffffff'::UUID",
+            "'happy'::ENUM('sad', 'happy')", "'{\"a\": [1, null]}'::JSON", "NULL::UUID",
+        ])?
+        sql.exec_script("SET TimeZone = 'UTC'")?
+        assert_same_text(["TIMESTAMPTZ '2026-12-31 10:02:03+01'"])?
+    }
+}
+
+test "unsupported column types fail before the statement writes" {
+    provide { Sys, Memory } {
+        make_items()?
+        assert err_of(try sql.returning_all<Item>("INSERT INTO items VALUES (9, 'nine') RETURNING id, [name] AS name", [])) == .Some(.Usage)
+        assert count_items()? == 2
+        assert sql"SELECT [1, 2]::VARCHAR".scalar<str>()? == "[1, 2]"
+    }
+}
+
+test "results larger than one DuckDB vector arrive whole and in order" {
+    provide { Sys, Memory } {
+        let xs = sql.column<i64>(sql"SELECT i FROM range(5000) t(i) ORDER BY i")?
+        assert xs.len() == 5000
+        for i in 0u64..5000 { assert xs[i] == i.to_i64() }
+    }
+}
+
+test "errors map onto sql.Error and keep DuckDB's message" {
+    provide { Sys, Memory } {
+        assert Duckdb.last_error_message() is .None
+        make_items()?
+        sql.exec_script("CREATE TABLE tags(item BIGINT REFERENCES items(id))")?
+        assert err_of(try sql.exec("INSERT INTO items VALUES (1, 'dup')", [])) == .Some(.UniqueViolation)
+        let .Some(msg) = Duckdb.last_error_message() else { assert false; return }
+        assert msg.contains("Duplicate key")
+        assert err_of(try sql.exec("INSERT INTO tags VALUES (77)", [])) == .Some(.ForeignKeyViolation)
+        assert err_of(try sql.exec("INSERT INTO items VALUES (5, NULL)", [])) == .Some(.Constraint)
+        assert err_of(try sql.exec("INSERT INTO items VALUES (5, 'bad')", [])) == .Some(.Constraint)
+        assert err_of(try sql.exec("SELECT nope FROM items", [])) == .Some(.Usage)
+        assert err_of(try sql.exec("SELECT ?::INT", [sql.text("x")])) == .Some(.Decode)
+        assert err_of(try sql.exec("SELECT ?::INT", [])) == .Some(.Usage)
+        assert err_of(try sql.exec("SELECT 1", [sql.int(1)])) == .Some(.Usage)
+        assert err_of(try sql.exec("SELECT ?", [sql.ext(.Postgres, 1, false, [])])) == .Some(.Usage)
+        assert err_of(try sql.exec("SELECT 1; SELECT 2", [])) == .Some(.Usage)
+        assert err_of(try sql.exec("SELECT 1\nFORM x y", [])) == .Some(.Syntax { at: 14 })
+        assert err_of(try sql.exec("SELECT 1;\n  SELEC 2", [])) == .Some(.Syntax { at: 12 })
+        assert err_of(try sql.exec_script("SELECT 1;\n  SELEC 2")) == .Some(.Syntax { at: 12 })
+    }
+}
+
+test "tx commits on success and rolls back on failure" {
+    provide { Sys, Memory } {
+        make_items()?
+        sql.tx(|mut t: sql.Tx| -> () { let _ = t.exec(sql"INSERT INTO items VALUES (3, 'three')")? })?
+        assert count_items()? == 3
+        let r = try sql.tx(|mut t: sql.Tx| -> () {
+            let _ = t.exec(sql"INSERT INTO items VALUES (4, 'four')")?
+            assert t.scalar<i64>(sql"SELECT count(*) FROM items")? == 4
+            assert count_items()? == 3
+            let _ = t.exec(sql"INSERT INTO items VALUES (4, 'again')")?
+        })
+        assert err_of(r) == .Some(.UniqueViolation)
+        assert count_items()? == 3
+    }
+}
+
+// DuckDB answers COMMIT with success here, although it has thrown the first insert away.
+test "commit fails when an ignored error already aborted the transaction" {
+    provide { Sys, Memory } {
+        make_items()?
+        let r = try sql.tx(|mut t: sql.Tx| -> () {
+            let _ = t.exec(sql"INSERT INTO items VALUES (3, 'three')")?
+            let _ = (try t.exec(sql"INSERT INTO items VALUES (1, 'dup')")).ok()
+        })
+        assert err_of(r) == .Some(.Transaction)
+        assert count_items()? == 2
+        let .Some(msg) = Duckdb.last_error_message() else { assert false; return }
+        assert msg.contains("Duplicate key")
+    }
+}
+
+test "an error that leaves the transaction alive still lets it commit" {
+    provide { Sys, Memory } {
+        make_items()?
+        sql.tx(|mut t: sql.Tx| -> () {
+            let _ = t.exec(sql"INSERT INTO items VALUES (3, 'three')")?
+            assert err_of(try sql.Db.run(.In(t.id()), .Exec, "SELECT ?", [], 0)) == .Some(.Usage)
+        })?
+        assert count_items()? == 3
+    }
+}
+
+test "colliding writers fail with Busy, and tx_retry recovers" {
+    provide { Sys, Memory } {
+        make_items()?
+        let a = sql.Db.begin(.Immediate)?
+        let b = sql.Db.begin(.Immediate)?
+        let _ = sql.Db.run(.In(a), .Exec, "UPDATE items SET name = 'a' WHERE id = 1", [], 0)?
+        assert err_of(try sql.Db.run(.In(b), .Exec, "UPDATE items SET name = 'b' WHERE id = 1", [], 0)) == .Some(.Busy)
+        sql.Db.rollback(b)?
+        let tries: u64 = 0
+        sql.tx_retry(3, |mut t: sql.Tx| -> Result<(), sql.Error> {
+            tries += 1
+            if tries == 2 { sql.Db.commit(a)? }
+            try { let _ = t.exec(sql"UPDATE items SET name = ${"c"} WHERE id = 1")? }
+        })?
+        assert tries >= 2
+        assert sql"SELECT name FROM items WHERE id = 1".scalar<str>()? == "c"
+    }
+}
+
+test "a duplicate key found at commit is a UniqueViolation" {
+    provide { Sys, Memory } {
+        make_items()?
+        let a = sql.Db.begin(.Deferred)?
+        let b = sql.Db.begin(.Deferred)?
+        let _ = sql.Db.run(.In(a), .Exec, "INSERT INTO items VALUES (7, 'a')", [], 0)?
+        let _ = sql.Db.run(.In(b), .Exec, "INSERT INTO items VALUES (7, 'b')", [], 0)?
+        sql.Db.commit(a)?
+        assert err_of(try sql.Db.commit(b)) == .Some(.UniqueViolation)
+        assert err_of(try sql.Db.rollback(b)) == .Some(.Transaction)
+        assert count_items()? == 3
+    }
+}
+
+test "transaction modes and handles fail closed" {
+    provide { Sys, Memory } {
+        make_items()?
+        assert err_of(try sql.Db.begin(.Exclusive)) == .Some(.Usage)
+        let ro = sql.Db.begin(.ReadOnly)?
+        assert err_of(try sql.Db.run(.In(ro), .Exec, "DELETE FROM items", [], 0)) == .Some(.Transaction)
+        sql.Db.rollback(ro)?
+        assert err_of(try sql.Db.run(.In(ro), .Exec, "DELETE FROM items", [], 0)) == .Some(.Transaction)
+        assert err_of(try sql.Db.run(.In(0), .Exec, "DELETE FROM items", [], 0)) == .Some(.Transaction)
+        assert err_of(try sql.exec("BEGIN", [])) == .Some(.Transaction)
+        assert err_of(try sql.exec_script("BEGIN; DELETE FROM items")) == .Some(.Transaction)
+        assert count_items()? == 2
+        sql.exec_script("BEGIN; INSERT INTO items VALUES (3, 'three'); COMMIT")?
+        assert count_items()? == 3
+        // The pooled connection is clean after a failed script.
+        sql.tx(|mut t: sql.Tx| -> () { let _ = t.exec(sql"DELETE FROM items")? })?
+        assert count_items()? == 0
+    }
+}
+
+priv fn nested_insert() needs { sql.Db } fails { sql.Error } {
+    sql.tx(|mut t: sql.Tx| -> () { let _ = t.exec(sql"INSERT INTO items VALUES (8, 'eight')")? })?
+}
+
+test "InTx shares the transaction, and nesting fails without breaking it" {
+    provide { Sys, Memory } {
+        make_items()?
+        sql.tx(|mut t: sql.Tx| -> () {
+            let _ = t.exec(sql"INSERT INTO items VALUES (3, 'three')")?
+            provide { sql.InTx(t.id()) } {
+                assert count_items()? == 3
+                assert err_of(try nested_insert()) == .Some(.Usage)
+                assert count_items()? == 3
+            }
+        })?
+        assert count_items()? == 3
+    }
+}
+
+test "migrations apply once" {
+    provide { Sys, Memory } {
+        let steps: Vec<sql.Migration> = [
+            sql.Migration { version: 1, name: "notes", up: "CREATE TABLE notes(id BIGINT PRIMARY KEY, body TEXT NOT NULL)" },
+            sql.Migration { version: 2, name: "seed", up: "INSERT INTO notes VALUES (1, 'a;b'); INSERT INTO notes VALUES (2, 'c')" },
+        ]
+        assert sql.migrate(steps.view_of())? == 2
+        assert sql.migrate(steps.view_of())? == 0
+        assert sql"SELECT count(*) FROM notes".scalar<i64>()? == 2
+    }
+}
+
+test "batches run in order" {
+    provide { Sys, Memory } {
+        make_items()?
+        let b = sql.batch()
+        let ins = b.exec(sql"INSERT INTO items VALUES (3, 'three')")
+        let all = b.query_all<Item>(sql"SELECT id, name FROM items ORDER BY id")
+        let out = b.run()?
+        assert out.exec(ins)? == 1
+        assert out.rows(all)?.len() == 3
+    }
+}
+
+priv fn two_at_once() -> (i64, i64) needs { sql.Db, std.tasks.Tasks } fails { sql.Error } {
+    let r1: Result<i64, sql.Error> = .Err(.Internal)
+    let r2: Result<i64, sql.Error> = .Err(.Internal)
+    scope {
+        let t1 = fork { sql"SELECT sum(i) FROM range(200000) t(i)".scalar<i64>()? }
+        let t2 = fork { count_items()? }
+        r1 = std.tasks.Task.join(move t1)
+        r2 = std.tasks.Task.join(move t2)
+    }
+    (r1?, r2?)
+}
+
+test "tasks share one layer" {
+    provide { Sys, Memory } {
+        make_items()?
+        provide { std.tasks.PoolTasks } {
+            for _ in 0..50 { assert two_at_once()? == (19999900000, 2) }
+        }
+    }
+}
+
+test "files persist, open read-only, and round-trip Parquet" {
+    provide { std.sys.Host, Sys } {
+        let dir = std.r#test.TempDir.with_prefix("sql-duckdb")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db = std.path.join(std.r#test.TempDir.path(dir), "a.duckdb")
+        let pq = std.path.join(std.r#test.TempDir.path(dir), "items.parquet")
+        provide { Open(db, .{}) } {
+            make_items()?
+            sql.exec_script("COPY items TO '$pq' (FORMAT parquet)")?
+            // Never committed, so closing the layer drops it.
+            let open = sql.Db.begin(.Deferred)?
+            let _ = sql.Db.run(.In(open), .Exec, "DELETE FROM items", [], 0)?
+        }
+        provide { Open(db, read_only: true, threads: 1, memory_limit: "256MB") } {
+            assert count_items()? == 2
+            assert err_of(try sql.exec("DELETE FROM items", [])) is .Some(_)
+            assert sql"SELECT current_setting('threads')".scalar<i64>()? == 1
+        }
+        provide { Memory } {
+            assert sql"SELECT name FROM read_parquet($pq) WHERE id = 2".scalar<str>()? == "two"
+        }
+        provide { MemoryWith(external_access: false) } {
+            assert err_of(try sql"SELECT count(*) FROM read_parquet($pq)".scalar<i64>()) == .Some(.Usage)
+        }
+    }
+}
+
+priv fn open_error(path: str, options: Options) -> Option<sql.Error> needs { Sys } {
+    err_of(try {
+        let p = file_pool_open(path, options)?
+        pool_close(p)
+    })
+}
+
+test "opening fails cleanly" {
+    provide { Sys } {
+        assert open_error("", Options {}) == .Some(.Usage)
+        assert open_error(":memory:", Options {}) == .Some(.Usage)
+        assert open_error("a\0b", Options {}) == .Some(.Usage)
+        assert open_error("/no/such/dir/x.duckdb", Options {}) == .Some(.Connection)
+        assert open_error("/no/such/dir/x.duckdb", Options { memory_limit: "lots" }) is .Some(_)
+    }
+}

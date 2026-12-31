@@ -1,0 +1,152 @@
+/// Public `sql.Db` and `Duckdb` layers over a `libduckdb` connection pool.
+namespace sql.duckdb
+
+/// Options for `Open` and `MemoryWith`. Pass fields as trailing labeled arguments
+/// (`sql.duckdb.Open("app.duckdb", threads: 4)`) or `.{}` for all defaults.
+@derive(Eq, Show)
+pub struct Options {
+    /// Open an existing file for reading only, so several processes can share it. An in-memory
+    /// database can't be read-only and fails to open.
+    pub read_only: bool = false,
+    /// Worker threads for queries. `0` keeps DuckDB's default of one for each core.
+    pub threads: u64 = 0,
+    /// Memory limit such as `"4GB"`. Empty keeps DuckDB's default of 80% of RAM.
+    pub memory_limit: str = "",
+    /// Let SQL reach other files and URLs (`read_parquet`, `COPY`, `ATTACH`, `LOAD`). Turn this off
+    /// before running SQL you don't trust.
+    pub external_access: bool = true,
+    /// Let DuckDB download the extensions that a query needs. When `false`, `INSTALL` still works.
+    pub autoinstall_extensions: bool = false,
+}
+
+/// DuckDB-specific peer service provided alongside `sql.Db` by every `sql.duckdb` layer.
+pub service Duckdb {
+    /// DuckDB's message for the most recent failure in this layer, since `sql.Error` carries no
+    /// text. Callers share it, so another task's failure can replace it. Messages can quote values
+    /// from your data.
+    fn last_error_message() -> Option<str>
+}
+
+/// The shim's pool address. Only `pool_open` makes one, and each layer closes the one it opened.
+@derive(Copy)
+priv struct Pool { priv raw: u64 }
+
+priv fn pool_open(path: str, options: Options) -> Pool needs { Sys } fails { sql.Error } {
+    let flags: u32 = 0
+    if options.read_only { flags += 1 }
+    if !options.external_access { flags += 2 }
+    if options.autoinstall_extensions { flags += 4 }
+    let code: i32 = 0
+    let raw = Sys.open(path, flags, options.threads, options.memory_limit, mut code)
+    check(code)?
+    Pool { raw }
+}
+
+priv fn file_pool_open(path: str, options: Options) -> Pool needs { Sys } fails { sql.Error } {
+    // DuckDB reads these as "in memory", which would lose the data without a word.
+    if path.is_empty() || path.starts_with(":memory:") { fail sql.Error.Usage }
+    pool_open(path, options)?
+}
+
+priv fn pool_close(pool: Pool) needs { Sys } { Sys.close(pool.raw) }
+
+priv fn pool_run(pool: Pool, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val]) -> sql.BatchOut needs { Sys } fails { sql.Error } {
+    let tx_id: u64 = match tx {
+        .Auto => 0,
+        // 0 means "no transaction" to the shim, so never let a bad handle autocommit.
+        .In(id) => if id == 0 { fail sql.Error.Transaction } else { id },
+    }
+    let want_rows = !(kind is sql.BatchKind.Exec)
+    let code: i32 = 0
+    let at: u64 = 0
+    let op = Sys.prepare(pool.raw, tx_id, s, params.len(), if want_rows { 1 } else { 0 }, mut code, mut at)
+    if code != 0 { fail error_from_code(code, at) }
+    defer Sys.finish(op)
+    for i in 0..params.len() { bind_val(op, i + 1, params[i])? }
+    let changes: i64 = 0
+    let ncols: u64 = 0
+    check(Sys.execute(op, mut changes, mut ncols))?
+    if want_rows { .Rows { rows: read_rows(op, ncols)? } } else { .Exec { changes } }
+}
+
+priv fn pool_exec_script(pool: Pool, s: str) needs { Sys } fails { sql.Error } {
+    let at: u64 = 0
+    let code = Sys.script(pool.raw, s, mut at)
+    if code != 0 { fail error_from_code(code, at) }
+}
+
+/// DuckDB has one transaction kind: a snapshot that takes no lock and fails with `Busy` when two
+/// writers collide. `Immediate` therefore starts the same transaction as `Deferred`. `Exclusive`
+/// fails, because DuckDB can't shut other writers out.
+priv fn pool_begin(pool: Pool, mode: sql.TxMode) -> u64 needs { Sys } fails { sql.Error } {
+    let read_only: i32 = match mode {
+        .Deferred | .Immediate => 0,
+        .ReadOnly => 1,
+        .Exclusive => fail sql.Error.Usage,
+    }
+    let id = std.sync.next_unique_id()
+    check(Sys.begin(pool.raw, id, read_only))?
+    id
+}
+
+priv fn pool_last_error(pool: Pool) -> Option<str> needs { Sys } {
+    let buf: Vec<u8> = Vec.filled<u8>(1024, 0)
+    while true {
+        let cap = buf.len()
+        let n = Sys.last_error(pool.raw, mut buf.items.slice_mut(0, cap))
+        if n == 0 { return .None }
+        if n <= cap {
+            let text: Option<str> = try { .Some(std.text.from_utf8_slice(buf.view_of()[0..n])?) } catch { std.Malformed { .. } => .None }
+            return text
+        }
+        buf = Vec.filled<u8>(n, 0)
+    }
+    .None
+}
+
+/// A DuckDB database file, created if it's missing. The layer closes it on `provide` exit and rolls
+/// back transactions that are still open. Only one process can have a file open for writing; another
+/// one fails with `sql.Error.Busy`.
+pub layer Open(path: str, options: Options): sql.Db, Duckdb needs { Sys } fails { sql.Error } {
+    let pool: Pool = file_pool_open(path, options)?
+    defer pool_close(pool)
+
+    fn dialect() -> sql.Dialect { .Duckdb }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { check(Sys.commit(pool.raw, tx_id))? }
+    fn rollback(tx_id: u64) fails { sql.Error } { check(Sys.rollback(pool.raw, tx_id))? }
+    fn run_savepoint(_tx_id: u64, _op: sql.SavepointOp, _seq: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn last_error_message() -> Option<str> { pool_last_error(pool) }
+}
+
+/// A fresh in-memory database with default options, dropped on `provide` exit.
+pub layer Memory: sql.Db, Duckdb needs { Sys } fails { sql.Error } {
+    let pool: Pool = pool_open("", Options {})?
+    defer pool_close(pool)
+
+    fn dialect() -> sql.Dialect { .Duckdb }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { check(Sys.commit(pool.raw, tx_id))? }
+    fn rollback(tx_id: u64) fails { sql.Error } { check(Sys.rollback(pool.raw, tx_id))? }
+    fn run_savepoint(_tx_id: u64, _op: sql.SavepointOp, _seq: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn last_error_message() -> Option<str> { pool_last_error(pool) }
+}
+
+/// A fresh in-memory database configured by `options`, dropped on `provide` exit.
+pub layer MemoryWith(options: Options): sql.Db, Duckdb needs { Sys } fails { sql.Error } {
+    let pool: Pool = pool_open("", options)?
+    defer pool_close(pool)
+
+    fn dialect() -> sql.Dialect { .Duckdb }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { pool_run(pool, tx, kind, s, params)? }
+    fn exec_script(s: str) fails { sql.Error } { pool_exec_script(pool, s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { pool_begin(pool, mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { check(Sys.commit(pool.raw, tx_id))? }
+    fn rollback(tx_id: u64) fails { sql.Error } { check(Sys.rollback(pool.raw, tx_id))? }
+    fn run_savepoint(_tx_id: u64, _op: sql.SavepointOp, _seq: u64) fails { sql.Error } { fail sql.Error.Usage }
+    fn last_error_message() -> Option<str> { pool_last_error(pool) }
+}
